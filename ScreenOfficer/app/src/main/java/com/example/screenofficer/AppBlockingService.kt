@@ -26,11 +26,13 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,7 +54,14 @@ class AppBlockingService : AccessibilityService() {
     private var overlay: View? = null
     private var overlayKey: OverlayKey? = null
 
-    private data class OverlayKey(val rule: AppRule, val foregroundPackage: String, val dayStart: Long)
+    private data class OverlayKey(
+        val rule: AppRule,
+        val foregroundPackage: String,
+        val dayStart: Long,
+        val extension: SoftExtension,
+        val addedMinutes: Long,
+        val darkTheme: Boolean,
+    )
 
     private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         stateVersion++
@@ -96,6 +105,12 @@ class AppBlockingService : AccessibilityService() {
         )
         registered = true
         scope.launch { monitor() }
+        scope.launch {
+            while (isActive) {
+                withContext(Dispatchers.IO) { usage.recordHistory() }
+                delay(60_000L)
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -119,17 +134,22 @@ class AppBlockingService : AccessibilityService() {
     private suspend fun monitor() {
         while (scope.isActive) {
             val version = stateVersion
+            val day = Weekday.today()
             val limits = withContext(Dispatchers.IO) {
                 val protected = SafetyApps.protectedPackages(this@AppBlockingService)
-                val appLimits = store.allRules().filter { it.enabled }.map { rule ->
-                    LimitTarget(rule, rule.packages - protected)
+                val appLimits = store.allRules().filter { it.enabled && it.appliesOn(day) }.map { rule ->
+                    LimitTarget(rule.effectiveOn(day), rule.packages - protected)
                 }
-                val categoryRules = store.allCategoryRules().filter { it.enabled }
-                val apps = if (categoryRules.isEmpty()) emptyList() else AppCatalog(this@AppBlockingService).loadApps()
-                appLimits + categoryRules.map { it.asTarget(apps) }
+                val categoryRules = store.allCategoryRules().filter { it.enabled && it.appliesOn(day) }
+                val apps = if (categoryRules.isEmpty()) emptyList() else AppCatalog(this@AppBlockingService, store).loadApps()
+                appLimits + categoryRules.map {
+                    val target = it.asTarget(apps)
+                    target.copy(rule = target.rule.effectiveOn(day))
+                }
             }
             if (version != stateVersion) continue
-            if (limits.isEmpty() || !canDisplay()) {
+            val trackedPackages = limits.flatMap { it.packages }.toSet()
+            if (trackedPackages.isEmpty() || !canDisplay()) {
                 hideOverlay()
                 // Package events, rule edits and unlock broadcasts wake an idle service.
                 changes.receive()
@@ -137,9 +157,21 @@ class AppBlockingService : AccessibilityService() {
             }
             val hint = foregroundHint
             val snapshot = withContext(Dispatchers.IO) {
-                usage.snapshot(limits.flatMap { it.packages }.toSet())
+                usage.snapshot(trackedPackages)
             }
-            if (version != stateVersion) continue
+            if (version != stateVersion || Weekday.today(snapshot.checkedAtMs) != day) continue
+            val settings = store.settings()
+            val usageOffset: (String) -> Long = { store.usageOffset(it, snapshot.checkedAtMs) }
+            if (snapshot.available && settings.hardProtection == HardProtection.UNTIL_MIDNIGHT) {
+                for (target in limits) {
+                    val rule = target.rule
+                    if (rule.mode != BlockMode.HARD) continue
+                    val measured = target.usedMs(snapshot.usageMs)
+                    if (BlockPolicy.shouldBlock(rule, measured - usageOffset(rule.id), null)) {
+                        store.noteHardLimitReached(rule, measured, snapshot.checkedAtMs)
+                    }
+                }
+            }
             // Window events can be transient dialogs and may never be followed by another
             // package event when that dialog closes. Reconcile them with measured resumed
             // activity state instead of trusting an untracked hint indefinitely. A short
@@ -151,18 +183,16 @@ class AppBlockingService : AccessibilityService() {
             if (!freshHint && snapshot.available) foregroundHint = snapshot.foregroundPackage
             // A window event can precede the corresponding UsageEvents event slightly.
             val exceeded = if (snapshot.available && canDisplay() && snapshot.foregroundPackage == current) {
-                BlockPolicy.exceededLimit(
-                    limits, current, snapshot.usageMs,
-                    snoozeThreshold = { store.snoozeThreshold(it, snapshot.checkedAtMs) },
-                    usageOffset = { store.usageOffset(it, snapshot.checkedAtMs) },
-                )
+                BlockPolicy.exceededLimit(limits, current, snapshot.usageMs, usageOffset) {
+                    store.snoozeThreshold(it, snapshot.checkedAtMs)
+                }
             } else null
             if (exceeded != null && current != null) {
-                showOverlay(exceeded, current, snapshot)
+                showOverlay(exceeded, current, snapshot, settings, usageOffset(exceeded.rule.id))
             } else {
                 hideOverlay()
             }
-            val trackingForeground = snapshot.available && current != null && limits.any { current in it.packages }
+            val trackingForeground = snapshot.available && current != null && current in trackedPackages
             withTimeoutOrNull(if (trackingForeground) 1_000L else 5_000L) { changes.receive() }
         }
     }
@@ -176,26 +206,42 @@ class AppBlockingService : AccessibilityService() {
         (getSystemService(POWER_SERVICE) as PowerManager).isInteractive &&
             !(getSystemService(KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
 
-    private fun showOverlay(limit: LimitTarget, foregroundPackage: String, snapshot: UsageSnapshot) {
+    private fun showOverlay(
+        limit: LimitTarget,
+        foregroundPackage: String,
+        snapshot: UsageSnapshot,
+        settings: OfficerSettings,
+        usageOffset: Long,
+    ) {
         val rule = limit.rule
-        val key = OverlayKey(rule, foregroundPackage, snapshot.dayStartMs)
+        val extension = if (rule.mode == BlockMode.SOFT) settings.softExtension else SoftExtension.NONE
+        val systemDark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        val darkTheme = settings.theme.darkMode ?: systemDark
+        val addedMinutes = store.snoozeAddedMinutes(rule.id, snapshot.checkedAtMs)
+        val key = OverlayKey(rule, foregroundPackage, snapshot.dayStartMs, extension, addedMinutes, darkTheme)
         if (overlayKey == key && overlay != null) {
             blockedUsage.checkpoint()
             return
         }
         hideOverlay()
-        val measuredMs = limit.usedMs(snapshot.usageMs, store.usageOffset(rule.id, snapshot.checkedAtMs))
-        val viewContext = ContextThemeWrapper(this, android.R.style.Theme_Material_Light_NoActionBar)
+        val measuredMs = limit.usedMs(snapshot.usageMs, usageOffset)
+        val viewContext = ContextThemeWrapper(
+            this,
+            if (darkTheme) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar,
+        )
+        val textColor = if (darkTheme) Color.rgb(221, 240, 230) else Color.rgb(22, 61, 54)
         val content = LinearLayout(viewContext).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(22), dp(22), dp(16))
         }
-        fun text(value: String, size: Float, bold: Boolean = false) {
+        fun text(value: String, size: Float, bold: Boolean = false, heading: Boolean = false) {
             content.addView(TextView(viewContext).apply {
                 text = value
                 textSize = size
-                setTextColor(Color.rgb(22, 61, 54))
+                setTextColor(textColor)
                 if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                if (heading) ViewCompat.setAccessibilityHeading(this, true)
                 setPadding(0, 0, 0, dp(10))
             })
         }
@@ -209,21 +255,22 @@ class AppBlockingService : AccessibilityService() {
                 bottomMargin = dp(4)
             })
         }
-        text(if (rule.mode == BlockMode.HARD) "Daily limit reached" else "Time for a check-in?", 23f, true)
-        val limitName = rule.sharedApps[foregroundPackage]?.let { "Shared limit · $it" } ?: rule.label
+        text(if (rule.mode == BlockMode.HARD) "Daily limit reached" else "Time for a check-in?", 23f, bold = true, heading = true)
+        val limitName = rule.sharedApps[foregroundPackage]?.let { "${rule.label} · $it" } ?: rule.label
         text(limitName, 16f, true)
         val timeUsed = if (limit.packages.size > 1) "min combined today" else "min used today"
-        text("${measuredMs / 60_000} $timeUsed · ${rule.limitMinutes} min limit", 14f)
+        val allowance = if (addedMinutes > 0) "${rule.limitMinutes} + $addedMinutes" else rule.limitMinutes.toString()
+        text("${measuredMs / 60_000} $timeUsed · $allowance min limit", 14f)
         text(rule.message, 16f)
-        text(
-            if (rule.mode == BlockMode.HARD)
-                "Blocked until midnight."
-            else "Take a break or continue for five minutes.",
-            14f,
-        )
+        val minuteUnit = if (extension.minutes == 1) "minute" else "minutes"
+        text(when {
+            rule.mode == BlockMode.HARD -> "Blocked until midnight."
+            extension == SoftExtension.NONE -> "Your limit resets at midnight."
+            else -> "Continuing changes today’s allowance to ${rule.limitMinutes} + ${addedMinutes + extension.minutes} min."
+        }, 14f)
         button("Go home") { goHome() }
-        if (rule.mode == BlockMode.SOFT) {
-            button("Continue for 5 more minutes") { clicked ->
+        if (extension != SoftExtension.NONE) {
+            button("Continue for ${extension.minutes} more $minuteUnit") { clicked ->
                 clicked.isEnabled = false
                 scope.launch {
                     // The snapshot excludes the live blocking interval. Persist the extension
@@ -232,12 +279,11 @@ class AppBlockingService : AccessibilityService() {
                     val fresh = withContext(Dispatchers.IO) { usage.snapshot(limit.packages) }
                     if (overlayKey != key) return@launch
                     if (fresh.available && fresh.dayStartMs == key.dayStart && version == stateVersion) {
-                        store.snooze(
-                            rule.id,
-                            limit.usedMs(fresh.usageMs, store.usageOffset(rule.id, fresh.checkedAtMs)),
-                            rule.mode, rule.enabled, fresh.checkedAtMs,
+                        val offset = store.usageOffset(rule.id, fresh.checkedAtMs)
+                        val extended = store.snooze(
+                            rule.id, limit.usedMs(fresh.usageMs, offset), rule.mode, rule.enabled, fresh.checkedAtMs,
                         )
-                        hideOverlay()
+                        if (extended) hideOverlay() else clicked.isEnabled = true
                     } else {
                         clicked.isEnabled = true
                     }
@@ -257,7 +303,7 @@ class AppBlockingService : AccessibilityService() {
         }
         val scroller = ScrollView(viewContext).apply {
             background = GradientDrawable().apply {
-                setColor(Color.rgb(255, 252, 245))
+                setColor(if (darkTheme) Color.rgb(28, 41, 35) else Color.rgb(255, 252, 245))
                 cornerRadius = dp(22).toFloat()
             }
             clipToOutline = true

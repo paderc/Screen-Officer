@@ -52,6 +52,13 @@ internal class BlockedUsageStore(
         }
     }
 
+    fun clear() {
+        synchronized(lock) {
+            active = null
+            check(preferences.edit().clear().commit()) { "Could not erase the saved block records." }
+        }
+    }
+
     fun intervals(from: Long, until: Long): List<BlockedUsageInterval> = synchronized(lock) {
         if (until <= from) return@synchronized emptyList()
         val now = wallClockMs()

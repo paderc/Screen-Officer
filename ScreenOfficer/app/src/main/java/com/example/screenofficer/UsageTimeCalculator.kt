@@ -16,6 +16,8 @@ data class BlockedUsageInterval(val packageName: String, val startMs: Long, val 
 
 data class UsageCalculation(val usageMs: Map<String, Long>, val foregroundPackage: String?)
 
+internal data class RecoveredUsageTail(val throughMs: Long, val usageMs: Map<String, Long>)
+
 /**
  * Reconstructs focused foreground sessions, clipped to the requested local day.
  * Events before midnight establish the initial state but do not add yesterday's usage.
@@ -115,4 +117,55 @@ object UsageTimeCalculator {
         closeSession(nowMs)
         return UsageCalculation(totals, foreground.takeIf { interactive && !locked })
     }
+}
+
+internal fun recoverUsageTail(
+    events: List<UsageTimeEvent>,
+    dayStartMs: Long,
+    checkpointMs: Long,
+    dayEndMs: Long,
+    blockedIntervals: List<BlockedUsageInterval> = emptyList(),
+): RecoveredUsageTail? {
+    val hasAnchor = events.any { event ->
+        event.timestampMs in dayStartMs..checkpointMs && when (event.kind) {
+            UsageEventKind.RESUMED -> !event.packageName.isNullOrBlank()
+            UsageEventKind.STARTUP, UsageEventKind.SHUTDOWN -> true
+            else -> false
+        }
+    }
+    if (!hasAnchor) return null
+    val lastEvent = events.asSequence().map { it.timestampMs }
+        .filter { it > checkpointMs && it < dayEndMs }.maxOrNull() ?: return null
+    val packages = events.asSequence().filter { it.kind == UsageEventKind.RESUMED }.mapNotNull { it.packageName }.toSet()
+    // Measure only the portion after the saved timestamp. Earlier events establish the
+    // foreground, screen and lock state at the boundary.
+    val measured = UsageTimeCalculator.calculate(events, checkpointMs, lastEvent, packages, blockedIntervals)
+    // Only close out the remaining quiet time if no app was being counted at the last event.
+    val through = if (measured.foregroundPackage == null) dayEndMs else lastEvent
+    return RecoveredUsageTail(through, measured.usageMs)
+}
+
+internal fun matchesRestoredHistory(
+    checkpoint: SavedDailyUsage,
+    firstEventMs: Long,
+    retainsCheckpointEvent: Boolean,
+    replayedPrefixUsage: () -> Map<String, Long>,
+): Boolean {
+    val earlierByMs = checkpoint.firstEventMs - firstEventMs
+    if (earlierByMs < 0L) return false
+    if (retainsCheckpointEvent) return true
+    if (earlierByMs > 1_000L || checkpoint.apps.size < 2) return false
+
+    // Android can revise the earliest event between captures. Exact per-app durations
+    // through the original cutoff corroborate the device even if one session changed.
+    val usage = replayedPrefixUsage()
+    val matches = checkpoint.apps.count { it.usedMs > 0 && usage[it.packageName] == it.usedMs }
+    return matches >= 2 && matches >= checkpoint.apps.size - 1
+}
+
+internal fun matchesRestoredPrefix(checkpoint: SavedDailyUsage, replayedUsage: Map<String, Long>): Boolean {
+    // Independent exact durations can corroborate an imported record even when Android
+    // no longer has the start of the day. Keep the saved portion and use the later events.
+    val matches = checkpoint.apps.count { it.usedMs > 0 && replayedUsage[it.packageName] == it.usedMs }
+    return matches >= 3 && matches * 4 >= checkpoint.apps.size * 3
 }
