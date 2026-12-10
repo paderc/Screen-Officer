@@ -1,25 +1,27 @@
-# ScreenOfficer M2 submission checklist
+# M3 release and demonstration checklist
 
-Checked items were verified on the Android emulator or by the build checks. Unchecked items still need evidence or packaging for submission.
+## Week 14 release preparation
 
-## Verified on the current build
+- [ ] Ask a teammate other than the person who wrote the setup instructions to build and run the selected version using the [README](../../README.md). Record the source ZIP or immutable tag, device or emulator API level, outcome, and any setup step that needed clarification.
+- [ ] Finish the [test summary](TEST_SUMMARY.md), [accessibility checks](ACCESSIBILITY.md), [data and risk checklist](PRIVACY_AND_RISKS.md), [two peer-session notes](USABILITY.md), and [three checked examples](../../AI_USE.md). Keep pending or failed checks marked as such.
+- [ ] Confirm the lecturer's decision on the offline-only route. If approved, attach the [separate networking exercise](../examples/networking/README.md) with its request, response, error, offline fallback and recovery evidence.
+- [ ] Rehearse the five-minute flow below on the APK paired with the submitted source. Record the rehearsal result and any fix that needs a recheck.
 
-- [x] Build the debug APK and pass lint, 23 unit tests, and 8 Android tests.
-- [x] Give Clock and Files one shared limit. Reach it, verify the blocking window over both apps, and use the soft block’s five-minute extension.
-- [x] View usage by app in History, move between days, and verify individual clearing for the Games limit and the shared limit.
-- [x] Reload saved rules from local storage in Android tests and verify that clearing one rule preserves the other rule and its extension.
+## Five-minute demo
 
-## Capture the remaining demo evidence
+Prepare a clean emulator with a fictional reminder, both permissions available, and a one-minute Clock soft limit that is close to being reached. Install the APK paired with the submitted source. The build identifier is in the [test summary](TEST_SUMMARY.md).
 
-- [ ] Save a limit, force-stop ScreenOfficer, and reopen it without clearing storage. Verify the saved limit is still present. Rotate during app selection and check that the selection survives.
-- [ ] Confirm that Android Usage Access and the Accessibility Service count toward the mobile capability criterion. With Usage Access on, disable the service and check that History and saved limits are available while blocking pauses. Re-enable the service and trigger the block again.
-- [ ] Revoke Usage Access. Show the unavailable state in History, follow the Settings prompt, and confirm usage returns after granting access.
-- [ ] Enable airplane mode with Wi-Fi off and demonstrate ScreenOfficer’s on-device core flow using real Android usage measurements for Clock and Files.
-- [ ] Confirm lecturer approval for the separate Week 7 networking exercise. Include its source and show loading, a successful response, an empty response, a failed request, an unexpected response, loss of connectivity, and recovery with retry. Label any mock service, fixture data, or simulated response.
+| Time | Show |
+| --- | --- |
+| 0:00–0:45 | Explain how an adult student uses a voluntary limit to pause distracting phone use. Show the permission descriptions on **Limits**. |
+| 0:45–2:15 | Show the Clock limit and its daily duration. Reopen ScreenOfficer to show the rule persists. Open Clock, show the block and choose **Go home** or **Continue for 5 more minutes**. |
+| 2:15–3:15 | Disable **ScreenOfficer app blocking** in Android Settings. Return to the app and show the status, saved rule, and available usage. Explain how local Android data supports an offline task and what stops when access is disabled. |
+| 3:15–4:30 | Show an automated test with its expected result, an accessibility check and any recorded peer observations. Connect an actual observation or defect to the corresponding improvement. |
+| 4:30–5:00 | Show the source snapshot and its APK. Name a limitation and a practical next iteration. |
 
-## Package and submit
+## Week 15 WIKAMP handoff
 
-- [ ] Commit the version being demonstrated. Record the repository link and exact commit ID, and provide the source tag or snapshot if used.
-- [ ] Attach the matching APK from `app/build/outputs/apk/debug/app-debug.apk` or provide the agreed demonstration access.
-- [ ] Include the [architecture brief](ARCHITECTURE_BRIEF.md), this checklist, and `AI_USE.md` with one reviewed change, the team’s decision, and the test result.
-- [ ] In WIKAMP, include the repository link, exact commit ID, and a short progress note with the core flow, verified evidence, and known limitations.
+- [ ] Verify `ScreenOfficer-M3-source.zip` and `ScreenOfficer-M3-debug.apk` together. The ZIP should contain the Gradle wrapper, source, and evidence. Compare the APK SHA-256 with the value in the [test summary](TEST_SUMMARY.md).
+- [ ] Confirm the ZIP contains both completed anonymised peer summaries. If the evidence changes, refresh the ZIP from the same source snapshot. Keep local settings, credentials, generated output, and personal demo or participant data out of the ZIP.
+- [ ] Submit the source ZIP and matching APK in the M3 assignment. The ZIP includes the README, test summary, usability notes, accessibility and data/risk notes, `AI_USE.md`, and known limitations.
+- [ ] Each team member completes their [individual contribution note](CONTRIBUTION.md) and an individual code discussion without generative AI. Bring one concrete implementation or testing decision to discuss.
