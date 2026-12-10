@@ -200,6 +200,58 @@ class UsageTimeCalculatorTest {
         assertNull(result.foregroundPackage)
     }
 
+    @Test fun historyRecoveryCountsOnlySessionsAfterTheSavedCheckpoint() {
+        val tail = recoverUsageTail(
+            listOf(
+                event(80, UsageEventKind.RESUMED),
+                event(150, UsageEventKind.PAUSED),
+                event(160, UsageEventKind.RESUMED, other),
+                event(170, UsageEventKind.SCREEN_OFF, null),
+            ),
+            dayStartMs = 0, checkpointMs = 100, dayEndMs = 200,
+            blockedIntervals = listOf(BlockedUsageInterval(app, 90, 110)),
+        )
+
+        assertEquals(RecoveredUsageTail(200L, mapOf(app to 40L, other to 10L)), tail)
+    }
+
+    @Test fun historyRecoveryDoesNotBridgeAGapBeforeTheFirstRetainedEvent() {
+        val events = listOf(event(120, UsageEventKind.RESUMED), event(160, UsageEventKind.PAUSED))
+        assertNull(recoverUsageTail(events, dayStartMs = 0, checkpointMs = 100, dayEndMs = 200))
+    }
+
+    @Test fun historyRecoveryKeepsAnUnconfirmedEndOfDayPartial() {
+        val events = listOf(
+            event(80, UsageEventKind.RESUMED),
+            event(150, UsageEventKind.RESUMED, other),
+        )
+        val tail = recoverUsageTail(events, dayStartMs = 0, checkpointMs = 100, dayEndMs = 200)
+        assertEquals(RecoveredUsageTail(150L, mapOf(app to 50L, other to 0L)), tail)
+    }
+
+    @Test fun restoredHistoryCanMatchANearbyStartThroughExactPrefixTotals() {
+        val checkpoint = SavedDailyUsage(
+            20261204, 1_000L, 10_000L, complete = false, apps = listOf(
+                AppUsage(app, "One", 2_547L),
+                AppUsage(other, "Two", 3_825L),
+                AppUsage("app.three", "Three", 1_230L),
+            ),
+        )
+        val sameDevice = mapOf(app to 2_547L, other to 3_825L, "app.three" to 900L)
+        assertTrue(matchesRestoredHistory(checkpoint, 431L, retainsCheckpointEvent = false) { sameDevice })
+        assertFalse(matchesRestoredHistory(checkpoint, 431L, retainsCheckpointEvent = false) { mapOf(app to 2_547L) })
+        assertFalse(matchesRestoredHistory(checkpoint, 1_001L, retainsCheckpointEvent = false) { sameDevice })
+    }
+
+    @Test fun restoredHistoryRequiresSeveralIndependentExactPrefixTotalsToExtendAnOlderRecord() {
+        val saved = (1..10).map { AppUsage("app.$it", "App $it", it * 100L + 17L) }
+        val checkpoint = SavedDailyUsage(20261129, 100L, 10_000L, complete = false, apps = saved)
+        val retained = saved.take(8).associate { it.packageName to it.usedMs }
+        assertTrue(matchesRestoredPrefix(checkpoint, retained))
+        assertFalse(matchesRestoredPrefix(checkpoint, retained - saved[0].packageName))
+        assertFalse(matchesRestoredPrefix(checkpoint.copy(apps = saved.take(2)), retained))
+    }
+
     @Test fun localMidnightHandlesDaylightSavingWithoutAssuming24Hours() {
         val original = TimeZone.getDefault()
         try {

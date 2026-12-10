@@ -23,8 +23,7 @@ class BlockedUsageStoreInstrumentedTest {
     @Before
     @After
     fun resetStore() {
-        store().stop()
-        preferences.edit().clear().apply()
+        store().clear()
     }
 
     @Test fun liveAndClosedIntervalsAreSharedAcrossStoreInstances() {
@@ -90,6 +89,25 @@ class BlockedUsageStoreInstrumentedTest {
         RuleStore(context).clear()
 
         assertEquals(listOf(BlockedUsageInterval(packageName, start, wall)), usage.intervals(start, wall))
+    }
+
+    @Test fun clearingBlockRecordsClearsLiveAndStoredIntervals() {
+        val usage = store()
+        usage.start(packageName)
+        advance(15_000L)
+        usage.stop()
+        usage.start(packageName)
+        advance(12_000L)
+        usage.checkpoint()
+        assertEquals(2, store().intervals(start, wall).size)
+
+        store().clear()
+        advance(15_000L)
+        usage.checkpoint()
+        usage.stop()
+
+        assertTrue(store().intervals(start, wall).isEmpty())
+        assertTrue(preferences.all.isEmpty())
     }
 
     @Test fun aForwardClockChangeDoesNotAddBlockedTime() {
